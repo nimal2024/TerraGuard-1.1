@@ -235,24 +235,43 @@
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
+                            android:gravity="center_vertical"
                             android:orientation="horizontal">
 
                             <TextView
-                                android:layout_width="0dp"
+                                android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:text="Daily Rainfall (mm)"
+                                android:text="24h Rainfall"
                                 android:textColor="@color/text_primary"
-                                android:textSize="13sp"
+                                android:textSize="12sp"
+                                android:textStyle="bold" />
+
+                            <TextView
+                                android:id="@+id/tvLiveRainBtn"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginStart="6dp"
+                                android:background="@color/risk_safe"
+                                android:clickable="true"
+                                android:focusable="true"
+                                android:paddingStart="7dp"
+                                android:paddingTop="2dp"
+                                android:paddingEnd="7dp"
+                                android:paddingBottom="2dp"
+                                android:text="🔄 Live"
+                                android:textColor="@color/card_white"
+                                android:textSize="10sp"
                                 android:textStyle="bold" />
 
                             <TextView
                                 android:id="@+id/tvRainfallValue"
-                                android:layout_width="wrap_content"
+                                android:layout_width="0dp"
                                 android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:gravity="end"
                                 android:text="150 mm (Heavy Rain)"
                                 android:textColor="@color/navy_primary"
-                                android:textSize="13sp"
+                                android:textSize="12sp"
                                 android:textStyle="bold" />
                         </LinearLayout>
 
@@ -612,3 +631,4 @@ Data: Esri World Imagery + AWS Terrarium DEM (Zoom 14)"
         app:menu="@menu/bottom_nav_menu" />
 
 </LinearLayout>
+```[cite: 10]
