@@ -38,7 +38,11 @@ import org.osmdroid.util.MapTileIndex
 import org.osmdroid.views.overlay.GroundOverlay
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polyline
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.TimeUnit
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -61,6 +65,11 @@ class MainActivity : AppCompatActivity() {
     private var safePointMarker: Marker? = null
     private var safeRouteLine: Polyline? = null
     private var showSafeRoute = false
+    private var liveRainfallMm: Int? = null
+    private val weatherHttpClient = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .build()
 
     private val locationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -164,6 +173,10 @@ class MainActivity : AppCompatActivity() {
         binding.cardLocation.setOnClickListener {
             Toast.makeText(this, "Refreshing GPS location...", Toast.LENGTH_SHORT).show()
             checkLocationPermission(forceFresh = true)
+        }
+
+        binding.tvLiveRainBtn.setOnClickListener {
+            fetchLiveRainfall(showToast = true)
         }
 
         binding.sbRainfall.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -337,10 +350,66 @@ class MainActivity : AppCompatActivity() {
                     updateOverlayOnly(binding.sbRainfall.progress)
                     updateDataTab(grid)
                     if (showSafeRoute) updateSafeRouteOverlay(grid)
+                    fetchLiveRainfall(showToast = false)
                 }
             } finally {
                 binding.pbLoading.visibility = View.GONE
                 setButtonsEnabled(true)
+            }
+        }
+    }
+
+    private fun fetchLiveRainfall(showToast: Boolean) {
+        if (showToast) {
+            Toast.makeText(this, "Fetching live 24h rainfall...", Toast.LENGTH_SHORT).show()
+        }
+        val lat = currentLat
+        val lon = currentLon
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val url = String.format(
+                    Locale.US,
+                    "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&hourly=precipitation&past_hours=24&forecast_hours=0",
+                    lat, lon
+                )
+                val req = Request.Builder().url(url).header("User-Agent", "TerraGuard-Android").build()
+                weatherHttpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) throw Exception("HTTP ${resp.code}")
+                    val body = resp.body?.string() ?: throw Exception("Empty response")
+                    val json = JSONObject(body)
+                    val hourly = json.getJSONObject("hourly")
+                    val arr = hourly.getJSONArray("precipitation")
+                    var sum = 0.0
+                    for (i in 0 until arr.length()) {
+                        if (!arr.isNull(i)) {
+                            sum += arr.optDouble(i, 0.0)
+                        }
+                    }
+                    val liveMm = sum.roundToInt().coerceIn(0, 300)
+                    withContext(Dispatchers.Main) {
+                        liveRainfallMm = liveMm
+                        binding.sbRainfall.progress = liveMm
+                        updateRainfallLabel(liveMm)
+                        updateOverlayOnly(liveMm)
+                        if (showToast) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Live 24h rainfall: $liveMm mm (Open-Meteo)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                if (showToast) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Offline: Adjust rainfall slider manually.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
             }
         }
     }
@@ -352,7 +421,16 @@ class MainActivity : AppCompatActivity() {
             mm < 180 -> "Heavy Rain"
             else -> "Extreme Rain"
         }
-        binding.tvRainfallValue.text = String.format(Locale.US, "%d mm (%s)", mm, label)
+        val base = liveRainfallMm
+        binding.tvRainfallValue.text = when {
+            base == null -> String.format(Locale.US, "%d mm (%s)", mm, label)
+            mm == base -> String.format(Locale.US, "● Live: %d mm (%s)", mm, label)
+            else -> {
+                val diff = mm - base
+                val sign = if (diff > 0) "+" else ""
+                String.format(Locale.US, "Sim: %d mm (%s%d mm)", mm, sign, diff)
+            }
+        }
     }
 
     private fun updateOverlayOnly(rainfallMm: Int) {
