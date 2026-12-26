@@ -466,18 +466,12 @@ class MainActivity : AppCompatActivity() {
         val dir = bearingToCompass(grid.highestBearingDegrees)
         binding.tvDataDetails.text = String.format(
             Locale.US,
-            "Center GPS: %s
-" +
-                    "Center Elevation: %d m
-" +
-                    "Lowest Point (2.5 km): %.1f m
-" +
-                    "Highest Point (2.5 km): %.1f m
-" +
-                    "Elevation Range: %.1f m
-" +
-                    "Nearest Highland Peak: %d m away (%s, %d°)
-" +
+            "Center GPS: %s\n" +
+                    "Center Elevation: %d m\n" +
+                    "Lowest Point (2.5 km): %.1f m\n" +
+                    "Highest Point (2.5 km): %.1f m\n" +
+                    "Elevation Range: %.1f m\n" +
+                    "Nearest Highland Peak: %d m away (%s, %d°)\n" +
                     "DEM Source: AWS Terrarium (Zoom 14, ~9.5m/px)",
             formatCoords(grid.centerLat, grid.centerLon),
             grid.centerElevation.roundToInt(),
@@ -499,25 +493,15 @@ class MainActivity : AppCompatActivity() {
         }
         binding.tvAlertsDetails.text = String.format(
             Locale.US,
-            "Simulated Rainfall: %d mm / 24h
-" +
-                    "Alert Level: %s
-" +
-                    "Estimated Lowland Area at Risk: %d%%
-" +
-                    "High Risk Cutoff: <= %.0f m
-" +
-                    "Caution Zone: %.0f m - %.0f m
-" +
-                    "Safe Highlands: > %.0f m
-
-" +
-                    "Official Emergency Contacts (Sri Lanka):
-" +
-                    "• Disaster Management Centre (DMC): 117
-" +
-                    "• Police Emergency: 119
-" +
+            "Simulated Rainfall: %d mm / 24h\n" +
+                    "Alert Level: %s\n" +
+                    "Estimated Lowland Area at Risk: %d%%\n" +
+                    "High Risk Cutoff: <= %.0f m\n" +
+                    "Caution Zone: %.0f m - %.0f m\n" +
+                    "Safe Highlands: > %.0f m\n\n" +
+                    "Official Emergency Contacts (Sri Lanka):\n" +
+                    "• Disaster Management Centre (DMC): 117\n" +
+                    "• Police Emergency: 119\n" +
                     "• Ambulance (Suwa Seriya): 1990",
             rainfallMm,
             severity,
@@ -536,10 +520,7 @@ class MainActivity : AppCompatActivity() {
         val totalMb = (demSize + osmSize + pdfSize) / (1024.0 * 1024.0)
         binding.tvCacheInfo.text = String.format(
             Locale.US,
-            "Offline Cache Used: %.2f MB
-• Terrain Tiles: %.2f MB
-• Satellite Tiles: %.2f MB
-• PDF Reports: %.2f MB",
+            "Offline Cache Used: %.2f MB\n• Terrain Tiles: %.2f MB\n• Satellite Tiles: %.2f MB\n• PDF Reports: %.2f MB",
             totalMb,
             demSize / (1024.0 * 1024.0),
             osmSize / (1024.0 * 1024.0),
