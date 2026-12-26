@@ -86,7 +86,7 @@ class MainActivity : AppCompatActivity() {
         setupMapView()
         binding.tvToggleRiskLayer.setOnClickListener {
             showRiskLayer = !showRiskLayer
-            riskGroundOverlay?.isEnabled = showRiskLayer
+            riskGroundOverlay?.let { it.isEnabled = showRiskLayer }
             binding.tvToggleRiskLayer.text = if (showRiskLayer) "🛰️ Satellite Only" else "🌊 Show Risk"
             binding.mapView.invalidate()
         }
