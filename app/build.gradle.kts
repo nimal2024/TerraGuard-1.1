@@ -17,7 +17,19 @@ android {
         versionName = "2.0.$buildNum"
     }
 
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("terraguard-debug.keystore")
+            storePassword = "terraguard123"
+            keyAlias = "terraguard"
+            keyPassword = "terraguard123"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
