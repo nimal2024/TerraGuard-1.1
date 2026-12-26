@@ -1,0 +1,643 @@
+package com.terraguard.floodrisk
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Rect
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.PixelCopy
+import android.view.View
+import android.widget.SeekBar
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import com.google.android.gms.tasks.CancellationTokenSource
+import com.terraguard.floodrisk.databinding.ActivityMainBinding
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.osmdroid.config.Configuration
+import org.osmdroid.tileprovider.cachemanager.CacheManager
+import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
+import org.osmdroid.util.BoundingBox
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.util.MapTileIndex
+import org.osmdroid.views.overlay.GroundOverlay
+import org.osmdroid.views.overlay.Marker
+import org.osmdroid.views.overlay.Polyline
+import java.io.File
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var binding: ActivityMainBinding
+    private lateinit var elevationManager: ElevationManager
+
+    private var currentLat = 6.9271 // Default Colombo fallback until GPS lock
+    private var currentLon = 79.8612
+    private var currentGrid: ElevationGrid? = null
+    private var lastRender: RiskRenderResult? = null
+
+    private var overlayJob: Job? = null
+    private var riskGroundOverlay: GroundOverlay? = null
+    private var safePointMarker: Marker? = null
+    private var safeRouteLine: Polyline? = null
+    private var showSafeRoute = false
+
+    private val locationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { perms ->
+        val granted = perms[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+                perms[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (granted) fetchGpsLocation(forceFresh = true) else loadMapAndTerrain()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // Internal storage config for osmdroid (Android 10-15 safe)
+        val osmdroidConfig = Configuration.getInstance()
+        osmdroidConfig.userAgentValue = packageName
+        osmdroidConfig.osmdroidBasePath = filesDir
+        osmdroidConfig.osmdroidTileCache = File(cacheDir, "osmdroid").apply { mkdirs() }
+
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        elevationManager = ElevationManager(this)
+        setupMapView()
+        setupControls()
+        setupBottomNavigation()
+        checkLocationPermission(forceFresh = false)
+        setupAutoUpdater()
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupMapView() {
+        // Custom Esri World Imagery source using correct {z}/{y}/{x} ordering
+        val esriSatellite = object : OnlineTileSourceBase(
+            "EsriWorldImagery",
+            1, 18, 256, ".jpg",
+            arrayOf("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/")
+        ) {
+            override fun getTileURLString(pMapTileIndex: Long): String {
+                val z = MapTileIndex.getZoom(pMapTileIndex)
+                val x = MapTileIndex.getX(pMapTileIndex)
+                val y = MapTileIndex.getY(pMapTileIndex)
+                return "$baseUrl$z/$y/$x"
+            }
+        }
+        binding.mapView.setTileSource(esriSatellite)
+        binding.mapView.setMultiTouchControls(false)
+        // Lock map panning so ScrollView never conflicts with the 2.5 km GPS circle
+        binding.mapView.setOnTouchListener { _, _ -> true }
+        binding.mapView.controller.setZoom(13.5)
+        binding.mapView.controller.setCenter(GeoPoint(currentLat, currentLon))
+    }
+
+    private fun setupControls() {
+        // Tap Location Card anytime to refresh live GPS
+        binding.cardLocation.setOnClickListener {
+            Toast.makeText(this, "Refreshing GPS location...", Toast.LENGTH_SHORT).show()
+            checkLocationPermission(forceFresh = true)
+        }
+
+        binding.sbRainfall.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                updateRainfallLabel(progress)
+                updateOverlayOnly(progress)
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
+        binding.btnSafePoint.setOnClickListener {
+            val grid = currentGrid
+            if (grid == null || !grid.hasData) {
+                Toast.makeText(this, "Terrain data not loaded yet.", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            showSafeRoute = !showSafeRoute
+            updateSafeRouteOverlay(grid)
+            if (showSafeRoute) {
+                val dir = bearingToCompass(grid.highestBearingDegrees)
+                Toast.makeText(
+                    this,
+                    String.format(
+                        Locale.US,
+                        "Highest ground: %dm (%dm %s)",
+                        grid.maxElevation.roundToInt(),
+                        grid.highestDistanceMeters,
+                        dir
+                    ),
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+
+        binding.btnOfflineCache.setOnClickListener {
+            cacheCurrentAreaOffline()
+        }
+
+        binding.btnExportShare.setOnClickListener {
+            val grid = currentGrid
+            val render = lastRender
+            if (grid == null || render == null || !grid.hasData) {
+                Toast.makeText(this, "Map still loading, please wait...", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            exportPdfWithPixelCopy(grid, render)
+        }
+
+        binding.btnRefreshGpsSettings.setOnClickListener {
+            binding.bottomNav.selectedItemId = R.id.nav_map
+            checkLocationPermission(forceFresh = true)
+        }
+
+        binding.btnClearCache.setOnClickListener {
+            lifecycleScope.launch(Dispatchers.IO) {
+                elevationManager.tileCacheDir.listFiles()?.forEach { it.deleteRecursively() }
+                File(cacheDir, "osmdroid").listFiles()?.forEach { it.deleteRecursively() }
+                File(cacheDir, "reports").listFiles()?.forEach { it.deleteRecursively() }
+                withContext(Dispatchers.Main) {
+                    updateCacheStats()
+                    Toast.makeText(this@MainActivity, "Offline cache cleared.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun setupBottomNavigation() {
+        binding.bottomNav.setOnItemSelectedListener { item ->
+            binding.tabMap.visibility = if (item.itemId == R.id.nav_map) View.VISIBLE else View.GONE
+            binding.tabData.visibility = if (item.itemId == R.id.nav_data) View.VISIBLE else View.GONE
+            binding.tabAlerts.visibility = if (item.itemId == R.id.nav_alerts) View.VISIBLE else View.GONE
+            binding.tabSettings.visibility = if (item.itemId == R.id.nav_settings) View.VISIBLE else View.GONE
+
+            if (item.itemId == R.id.nav_settings) updateCacheStats()
+            true
+        }
+    }
+
+    private fun checkLocationPermission(forceFresh: Boolean) {
+        val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+        val coarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION)
+        if (fine == PackageManager.PERMISSION_GRANTED || coarse == PackageManager.PERMISSION_GRANTED) {
+            fetchGpsLocation(forceFresh)
+        } else {
+            locationPermissionLauncher.launch(
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+            )
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun fetchGpsLocation(forceFresh: Boolean) {
+        val fused = LocationServices.getFusedLocationProviderClient(this)
+        if (forceFresh) {
+            requestCurrentLocation(fused)
+            return
+        }
+        fused.lastLocation.addOnSuccessListener { loc ->
+            if (loc != null) {
+                applyLocation(loc.latitude, loc.longitude, loc.accuracy)
+            } else {
+                requestCurrentLocation(fused)
+            }
+        }.addOnFailureListener {
+            requestCurrentLocation(fused)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun requestCurrentLocation(fused: com.google.android.gms.location.FusedLocationProviderClient) {
+        binding.tvGpsStatus.text = "2.5 km Radius  •  ● Acquiring Live GPS..."
+        val cts = CancellationTokenSource()
+        fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token)
+            .addOnSuccessListener { loc ->
+                if (loc != null) {
+                    applyLocation(loc.latitude, loc.longitude, loc.accuracy)
+                } else {
+                    binding.tvGpsStatus.text = "2.5 km Radius  •  ● Default View (Tap Card for GPS)"
+                    loadMapAndTerrain()
+                }
+            }
+            .addOnFailureListener {
+                binding.tvGpsStatus.text = "2.5 km Radius  •  ● Default View (Tap Card for GPS)"
+                loadMapAndTerrain()
+            }
+    }
+
+    private fun applyLocation(lat: Double, lon: Double, accuracy: Float) {
+        currentLat = lat
+        currentLon = lon
+        binding.tvGpsStatus.text = "2.5 km Radius  •  ● GPS Active"
+        binding.tvGpsAccuracy.text = String.format(Locale.US, "GPS Accuracy: %dm", accuracy.roundToInt())
+        loadMapAndTerrain()
+    }
+
+    private fun setButtonsEnabled(enabled: Boolean) {
+        binding.btnSafePoint.isEnabled = enabled
+        binding.btnOfflineCache.isEnabled = enabled
+        binding.btnExportShare.isEnabled = enabled
+    }
+
+    private fun loadMapAndTerrain() {
+        binding.tvLocationCoords.text = "Current Location: ${formatCoords(currentLat, currentLon)}"
+        binding.pbLoading.visibility = View.VISIBLE
+        setButtonsEnabled(false)
+
+        lifecycleScope.launch {
+            try {
+                val grid = elevationManager.loadElevationGrid(currentLat, currentLon, 2500.0, 200)
+                currentGrid = grid
+
+                // Fit MapView cleanly to exact 2.5 km BoundingBox after layout
+                val bbox = BoundingBox(grid.maxLat, grid.maxLon, grid.minLat, grid.minLon)
+                binding.mapView.post {
+                    binding.mapView.zoomToBoundingBox(bbox, false, 0)
+                    binding.mapView.controller.setCenter(GeoPoint(currentLat, currentLon))
+                }
+
+                if (!grid.hasData) {
+                    binding.tvElevation.text = "Elevation: Unavailable"
+                    binding.tvRiskWarning.text = "⚠ No internet & no offline terrain data for this area"
+                    Toast.makeText(
+                        this@MainActivity,
+                        "No internet & no offline terrain data for this area.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    binding.tvElevation.text = String.format(Locale.US, "Elevation: %dm", grid.centerElevation.roundToInt())
+                    updateRainfallLabel(binding.sbRainfall.progress)
+                    updateOverlayOnly(binding.sbRainfall.progress)
+                    updateDataTab(grid)
+                    if (showSafeRoute) updateSafeRouteOverlay(grid)
+                }
+            } finally {
+                binding.pbLoading.visibility = View.GONE
+                setButtonsEnabled(true)
+            }
+        }
+    }
+
+    private fun updateRainfallLabel(mm: Int) {
+        val label = when {
+            mm < 40 -> "Light Rain"
+            mm < 100 -> "Moderate Rain"
+            mm < 180 -> "Heavy Rain"
+            else -> "Extreme Rain"
+        }
+        binding.tvRainfallValue.text = String.format(Locale.US, "%d mm (%s)", mm, label)
+    }
+
+    private fun updateOverlayOnly(rainfallMm: Int) {
+        val grid = currentGrid ?: return
+        if (!grid.hasData) return
+
+        // Cancel any previous in-flight render job to prevent flicker / race conditions
+        overlayJob?.cancel()
+        overlayJob = lifecycleScope.launch {
+            val result = withContext(Dispatchers.Default) {
+                RiskOverlayGenerator.generateOverlay(grid, rainfallMm)
+            }
+            lastRender = result
+
+            // Reuse single GroundOverlay anchored to exact GPS bounds (zero drift, no leak)
+            val overlay = riskGroundOverlay ?: GroundOverlay().also {
+                riskGroundOverlay = it
+                binding.mapView.overlays.add(0, it)
+            }
+            overlay.setPosition(GeoPoint(grid.maxLat, grid.minLon), GeoPoint(grid.minLat, grid.maxLon))
+            overlay.image = result.bitmap
+            binding.mapView.invalidate()
+
+            binding.tvRiskWarning.text = String.format(
+                Locale.US,
+                "⚠ Warning: Estimated Lowland Flood Risk %d%%",
+                result.riskPercent
+            )
+            binding.tvLegendHigh.text = String.format(Locale.US, "■ High (<=%.0fm)", result.highCutoffMeters)
+            binding.tvLegendCaution.text = String.format(
+                Locale.US,
+                "■ Caution (%.0f-%.0fm)",
+                result.highCutoffMeters,
+                result.cautionCutoffMeters
+            )
+            binding.tvLegendSafe.text = String.format(Locale.US, "■ Safe (>%.0fm)", result.cautionCutoffMeters)
+
+            updateAlertsTab(rainfallMm, result)
+        }
+    }
+
+    private fun updateSafeRouteOverlay(grid: ElevationGrid) {
+        safePointMarker?.let { binding.mapView.overlays.remove(it) }
+        safeRouteLine?.let { binding.mapView.overlays.remove(it) }
+        safePointMarker = null
+        safeRouteLine = null
+
+        if (showSafeRoute) {
+            val start = GeoPoint(grid.centerLat, grid.centerLon)
+            val end = GeoPoint(grid.highestLat, grid.highestLon)
+
+            val line = Polyline().apply {
+                setPoints(listOf(start, end))
+                outlinePaint.color = Color.parseColor("#2E9E5B")
+                outlinePaint.strokeWidth = 7f
+            }
+            val marker = Marker(binding.mapView).apply {
+                position = end
+                title = String.format(Locale.US, "Highest Ground (%dm)", grid.maxElevation.roundToInt())
+                snippet = String.format(
+                    Locale.US,
+                    "%dm %s from you",
+                    grid.highestDistanceMeters,
+                    bearingToCompass(grid.highestBearingDegrees)
+                )
+                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+            }
+            safeRouteLine = line
+            safePointMarker = marker
+            binding.mapView.overlays.add(line)
+            binding.mapView.overlays.add(marker)
+        }
+        binding.mapView.invalidate()
+    }
+
+    private fun cacheCurrentAreaOffline() {
+        val grid = currentGrid
+        Toast.makeText(this, "Caching satellite & terrain tiles for offline use...", Toast.LENGTH_SHORT).show()
+        loadMapAndTerrain()
+
+        if (grid != null) {
+            try {
+                val bbox = BoundingBox(grid.maxLat, grid.maxLon, grid.minLat, grid.minLon)
+                val cacheManager = CacheManager(binding.mapView)
+                cacheManager.downloadAreaAsyncNoUI(
+                    this,
+                    bbox,
+                    13,
+                    15,
+                    object : CacheManager.CacheManagerCallback {
+                        override fun onTaskComplete() {
+                            runOnUiThread {
+                                Toast.makeText(this@MainActivity, "Offline map saved!", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                        override fun updateProgress(progress: Int, currentZoomLevel: Int, zoomMin: Int, zoomMax: Int) {}
+                        override fun downloadStarted() {}
+                        override fun setPossibleTilesInArea(total: Int) {}
+                        override fun onTaskFailed(errors: Int) {}
+                    }
+                )
+            } catch (_: Exception) {
+                // Terrain tiles still cached via ElevationManager
+            }
+        }
+    }
+
+    private fun exportPdfWithPixelCopy(grid: ElevationGrid, render: RiskRenderResult) {
+        setButtonsEnabled(false)
+        val view = binding.mapContainer
+        val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+        val location = IntArray(2)
+        view.getLocationInWindow(location)
+        val rect = Rect(location[0], location[1], location[0] + view.width, location[1] + view.height)
+
+        val onBitmapReady: (Bitmap) -> Unit = { captured ->
+            lifecycleScope.launch {
+                try {
+                    val file = PdfExporter.generateA4PdfFile(
+                        context = this@MainActivity,
+                        mapSnapshot = captured,
+                        lat = currentLat,
+                        lon = currentLon,
+                        elevationMeters = grid.centerElevation.roundToInt(),
+                        rainfallMm = binding.sbRainfall.progress,
+                        riskPercent = render.riskPercent,
+                        highCutoff = render.highCutoffMeters,
+                        cautionCutoff = render.cautionCutoffMeters
+                    )
+                    PdfExporter.sharePdfFile(this@MainActivity, file, binding.sbRainfall.progress, render.riskPercent)
+                } finally {
+                    captured.recycle()
+                    setButtonsEnabled(true)
+                }
+            }
+        }
+
+        try {
+            PixelCopy.request(
+                window,
+                rect,
+                bitmap,
+                { copyResult ->
+                    if (copyResult == PixelCopy.SUCCESS) {
+                        onBitmapReady(bitmap)
+                    } else {
+                        val canvas = Canvas(bitmap)
+                        view.draw(canvas)
+                        onBitmapReady(bitmap)
+                    }
+                },
+                Handler(Looper.getMainLooper())
+            )
+        } catch (_: Exception) {
+            val canvas = Canvas(bitmap)
+            view.draw(canvas)
+            onBitmapReady(bitmap)
+        }
+    }
+
+    private fun updateDataTab(grid: ElevationGrid) {
+        val dir = bearingToCompass(grid.highestBearingDegrees)
+        binding.tvDataDetails.text = String.format(
+            Locale.US,
+            "Center GPS: %s
+" +
+                    "Center Elevation: %d m
+" +
+                    "Lowest Point (2.5 km): %.1f m
+" +
+                    "Highest Point (2.5 km): %.1f m
+" +
+                    "Elevation Range: %.1f m
+" +
+                    "Nearest Highland Peak: %d m away (%s, %d°)
+" +
+                    "DEM Source: AWS Terrarium (Zoom 14, ~9.5m/px)",
+            formatCoords(grid.centerLat, grid.centerLon),
+            grid.centerElevation.roundToInt(),
+            grid.minElevation,
+            grid.maxElevation,
+            (grid.maxElevation - grid.minElevation),
+            grid.highestDistanceMeters,
+            dir,
+            grid.highestBearingDegrees
+        )
+    }
+
+    private fun updateAlertsTab(rainfallMm: Int, render: RiskRenderResult) {
+        val severity = when {
+            rainfallMm < 40 -> "LOW (Light Rain)"
+            rainfallMm < 100 -> "MODERATE (Watch Lowlands)"
+            rainfallMm < 180 -> "HIGH (Heavy Rain Alert)"
+            else -> "CRITICAL (Extreme Rain)"
+        }
+        binding.tvAlertsDetails.text = String.format(
+            Locale.US,
+            "Simulated Rainfall: %d mm / 24h
+" +
+                    "Alert Level: %s
+" +
+                    "Estimated Lowland Area at Risk: %d%%
+" +
+                    "High Risk Cutoff: <= %.0f m
+" +
+                    "Caution Zone: %.0f m - %.0f m
+" +
+                    "Safe Highlands: > %.0f m
+
+" +
+                    "Official Emergency Contacts (Sri Lanka):
+" +
+                    "• Disaster Management Centre (DMC): 117
+" +
+                    "• Police Emergency: 119
+" +
+                    "• Ambulance (Suwa Seriya): 1990",
+            rainfallMm,
+            severity,
+            render.riskPercent,
+            render.highCutoffMeters,
+            render.highCutoffMeters,
+            render.cautionCutoffMeters,
+            render.cautionCutoffMeters
+        )
+    }
+
+    private fun updateCacheStats() {
+        val demSize = folderSizeBytes(elevationManager.tileCacheDir)
+        val osmSize = folderSizeBytes(File(cacheDir, "osmdroid"))
+        val pdfSize = folderSizeBytes(File(cacheDir, "reports"))
+        val totalMb = (demSize + osmSize + pdfSize) / (1024.0 * 1024.0)
+        binding.tvCacheInfo.text = String.format(
+            Locale.US,
+            "Offline Cache Used: %.2f MB
+• Terrain Tiles: %.2f MB
+• Satellite Tiles: %.2f MB
+• PDF Reports: %.2f MB",
+            totalMb,
+            demSize / (1024.0 * 1024.0),
+            osmSize / (1024.0 * 1024.0),
+            pdfSize / (1024.0 * 1024.0)
+        )
+    }
+
+    private fun folderSizeBytes(dir: File): Long {
+        if (!dir.exists()) return 0L
+        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }
+
+    private fun formatCoords(lat: Double, lon: Double): String {
+        val ns = if (lat >= 0) "N" else "S"
+        val ew = if (lon >= 0) "E" else "W"
+        return String.format(Locale.US, "%.4f° %s, %.4f° %s", abs(lat), ns, abs(lon), ew)
+    }
+
+    private fun bearingToCompass(deg: Int): String {
+        val dirs = arrayOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+        return dirs[((deg + 22.5) / 45.0).toInt() % 8]
+    }
+
+
+    private fun setupAutoUpdater() {
+        binding.tvAppVersion.text = String.format(
+            Locale.US,
+            "TerraGuard v%s (Build #%d) • Zero-API-Key Native Android App\nData: Esri World Imagery + AWS Terrarium DEM (Zoom 14)",
+            BuildConfig.VERSION_NAME,
+            BuildConfig.VERSION_CODE
+        )
+        binding.etGithubRepo.setText(AppUpdater.getSavedRepo(this))
+
+        binding.btnCheckUpdates.setOnClickListener {
+            val repoText = binding.etGithubRepo.text.toString()
+            AppUpdater.saveRepo(this, repoText)
+            if (AppUpdater.getSavedRepo(this).isEmpty()) {
+                Toast.makeText(this, "Enter your GitHub repo as username/repo", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            checkUpdatesNow(silent = false)
+        }
+
+        if (AppUpdater.getSavedRepo(this).isNotEmpty()) {
+            checkUpdatesNow(silent = true)
+        }
+    }
+
+    private fun checkUpdatesNow(silent: Boolean) {
+        lifecycleScope.launch {
+            if (!silent) {
+                Toast.makeText(this@MainActivity, "Checking GitHub Releases...", Toast.LENGTH_SHORT).show()
+            }
+            val update = AppUpdater.checkForUpdate(this@MainActivity)
+            if (update != null) {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Update Available (${update.tagName})")
+                    .setMessage("A newer version of TerraGuard is ready on GitHub Releases.\n\nDownload and install now?")
+                    .setPositiveButton("Update Now") { _, _ ->
+                        downloadAndInstallUpdate(update)
+                    }
+                    .setNegativeButton("Later", null)
+                    .show()
+            } else if (!silent) {
+                Toast.makeText(
+                    this@MainActivity,
+                    "You are on the latest version (v${BuildConfig.VERSION_NAME}).",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    private fun downloadAndInstallUpdate(update: UpdateInfo) {
+        Toast.makeText(this, "Downloading ${update.tagName}...", Toast.LENGTH_LONG).show()
+        lifecycleScope.launch {
+            val apkFile = AppUpdater.downloadApk(this@MainActivity, update.apkUrl)
+            if (apkFile != null) {
+                AppUpdater.installApk(this@MainActivity, apkFile)
+            } else {
+                Toast.makeText(this@MainActivity, "Update download failed. Try again later.", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        binding.mapView.onResume()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        binding.mapView.onPause()
+    }
+
+    override fun onDestroy() {
+        overlayJob?.cancel()
+        binding.mapView.onDetach()
+        super.onDestroy()
+    }
+}

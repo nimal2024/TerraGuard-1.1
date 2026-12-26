@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">TerraGuard</string>
+    <string name="header_title">DISASTER RISK MAP</string>
+    <string name="disclaimer">Terrain &amp; contours use open DEM data. Flood risk is an estimate only. Follow official DMC / Met Dept advisories.</string>
+</resources>
