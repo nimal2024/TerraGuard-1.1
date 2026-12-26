@@ -2,6 +2,7 @@ package com.terraguard.floodrisk
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -13,9 +14,9 @@ data class RiskRenderResult(
 )
 
 /**
- * Generates the transparent color-coded elevation + 5m pixel-contour overlay
- * using RELATIVE elevation (E - E_min), so it works equally accurately
- * in coastal lowlands and highland cities.
+ * Generates a clean, semi-transparent color-coded elevation + 10m contour overlay.
+ * Uses relative elevation (E - E_min) for flood risk bands and 10m intervals
+ * for crisp, uncluttered contour lines so satellite imagery & place names stay readable.
  */
 object RiskOverlayGenerator {
 
@@ -53,21 +54,22 @@ object RiskOverlayGenerator {
                 val rel = e - grid.minElevation
                 insideCount++
 
-                val band = (rel / 5f).toInt()
+                // 10-meter contour interval (clean, uncluttered lines)
+                val band = floor(e / 10f).toInt()
                 val isContour = if (x > 0 && y > 0) {
-                    val leftBand = ((grid.elevations[idx - 1] - grid.minElevation) / 5f).toInt()
-                    val upBand = ((grid.elevations[idx - n] - grid.minElevation) / 5f).toInt()
+                    val leftBand = floor(grid.elevations[idx - 1] / 10f).toInt()
+                    val upBand = floor(grid.elevations[idx - n] / 10f).toInt()
                     band != leftBand || band != upBand
                 } else false
 
                 pixels[idx] = when {
-                    isContour -> Color.argb(190, 255, 255, 255)
+                    isContour -> Color.argb(150, 255, 255, 255) // Soft 10m white contour line
                     rel <= highDelta -> {
                         highCount++
-                        Color.argb(130, 217, 56, 58) // Red: High Risk
+                        Color.argb(110, 217, 56, 58) // Red: High Risk
                     }
-                    rel <= cautionDelta -> Color.argb(115, 232, 146, 37) // Orange: Caution
-                    else -> Color.argb(100, 46, 158, 91) // Green: Safe Highlands
+                    rel <= cautionDelta -> Color.argb(95, 232, 146, 37) // Amber: Caution
+                    else -> Color.argb(75, 46, 158, 91) // Green: Safe Highlands
                 }
             }
         }

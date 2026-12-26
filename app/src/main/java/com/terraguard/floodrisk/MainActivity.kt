@@ -29,7 +29,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.osmdroid.config.Configuration
 import org.osmdroid.tileprovider.cachemanager.CacheManager
+import org.osmdroid.tileprovider.MapTileProviderBasic
 import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
+import org.osmdroid.views.overlay.TilesOverlay
 import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.util.MapTileIndex
@@ -53,6 +55,7 @@ class MainActivity : AppCompatActivity() {
 
     private var overlayJob: Job? = null
     private var riskGroundOverlay: GroundOverlay? = null
+    private var labelsOverlay: TilesOverlay? = null
     private var safePointMarker: Marker? = null
     private var safeRouteLine: Polyline? = null
     private var showSafeRoute = false
@@ -104,6 +107,26 @@ class MainActivity : AppCompatActivity() {
         binding.mapView.setMultiTouchControls(false)
         // Lock map panning so ScrollView never conflicts with the 2.5 km GPS circle
         binding.mapView.setOnTouchListener { _, _ -> true }
+        // Transparent Place Names & Boundaries overlay (drawn ABOVE risk colors)
+        val esriLabels = object : OnlineTileSourceBase(
+            "EsriWorldLabels",
+            1, 18, 256, ".png",
+            arrayOf("https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/")
+        ) {
+            override fun getTileURLString(pMapTileIndex: Long): String {
+                val z = MapTileIndex.getZoom(pMapTileIndex)
+                val x = MapTileIndex.getX(pMapTileIndex)
+                val y = MapTileIndex.getY(pMapTileIndex)
+                return "$baseUrl$z/$y/$x"
+            }
+        }
+        val labelsProvider = MapTileProviderBasic(applicationContext, esriLabels)
+        labelsOverlay = TilesOverlay(labelsProvider, applicationContext).apply {
+            loadingBackgroundColor = Color.TRANSPARENT
+            loadingLineColor = Color.TRANSPARENT
+        }
+        binding.mapView.overlays.add(labelsOverlay)
+
         binding.mapView.controller.setZoom(13.5)
         binding.mapView.controller.setCenter(GeoPoint(currentLat, currentLon))
     }
