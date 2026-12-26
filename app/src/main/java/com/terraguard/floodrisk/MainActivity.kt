@@ -55,7 +55,9 @@ class MainActivity : AppCompatActivity() {
 
     private var overlayJob: Job? = null
     private var riskGroundOverlay: GroundOverlay? = null
+    private var roadsOverlay: TilesOverlay? = null
     private var labelsOverlay: TilesOverlay? = null
+    private var showRiskLayer = true
     private var safePointMarker: Marker? = null
     private var safeRouteLine: Polyline? = null
     private var showSafeRoute = false
@@ -82,6 +84,12 @@ class MainActivity : AppCompatActivity() {
 
         elevationManager = ElevationManager(this)
         setupMapView()
+        binding.tvToggleRiskLayer.setOnClickListener {
+            showRiskLayer = !showRiskLayer
+            riskGroundOverlay?.isEnabled = showRiskLayer
+            binding.tvToggleRiskLayer.text = if (showRiskLayer) "🛰️ Satellite Only" else "🌊 Show Risk"
+            binding.mapView.invalidate()
+        }
         setupControls()
         setupBottomNavigation()
         checkLocationPermission(forceFresh = false)
@@ -107,7 +115,27 @@ class MainActivity : AppCompatActivity() {
         binding.mapView.setMultiTouchControls(false)
         // Lock map panning so ScrollView never conflicts with the 2.5 km GPS circle
         binding.mapView.setOnTouchListener { _, _ -> true }
-        // Transparent Place Names & Boundaries overlay (drawn ABOVE risk colors)
+        // Transparent Roads & Highways overlay (drawn ABOVE risk colors)
+        val esriRoads = object : OnlineTileSourceBase(
+            "EsriWorldRoads",
+            1, 18, 256, ".png",
+            arrayOf("https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/")
+        ) {
+            override fun getTileURLString(pMapTileIndex: Long): String {
+                val z = MapTileIndex.getZoom(pMapTileIndex)
+                val x = MapTileIndex.getX(pMapTileIndex)
+                val y = MapTileIndex.getY(pMapTileIndex)
+                return "$baseUrl$z/$y/$x"
+            }
+        }
+        val roadsProvider = MapTileProviderBasic(applicationContext, esriRoads)
+        roadsOverlay = TilesOverlay(roadsProvider, applicationContext).apply {
+            loadingBackgroundColor = Color.TRANSPARENT
+            loadingLineColor = Color.TRANSPARENT
+        }
+        binding.mapView.overlays.add(roadsOverlay)
+
+        // Transparent Place Names & Boundaries overlay (drawn ABOVE roads & risk colors)
         val esriLabels = object : OnlineTileSourceBase(
             "EsriWorldLabels",
             1, 18, 256, ".png",
@@ -344,6 +372,7 @@ class MainActivity : AppCompatActivity() {
                 riskGroundOverlay = it
                 binding.mapView.overlays.add(0, it)
             }
+            overlay.isEnabled = showRiskLayer
             overlay.setPosition(GeoPoint(grid.maxLat, grid.minLon), GeoPoint(grid.minLat, grid.maxLon))
             overlay.image = result.bitmap
             binding.mapView.invalidate()
