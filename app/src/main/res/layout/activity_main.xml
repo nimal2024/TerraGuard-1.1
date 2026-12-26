@@ -631,4 +631,3 @@ Data: Esri World Imagery + AWS Terrarium DEM (Zoom 14)"
         app:menu="@menu/bottom_nav_menu" />
 
 </LinearLayout>
-```[cite: 10]
