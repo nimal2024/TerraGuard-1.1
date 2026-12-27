@@ -58,12 +58,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var elevationManager: ElevationManager
 
-    private var currentLat = 6.9271 // Default fallback until GPS lock
+    private var currentLat = 6.9271
     private var currentLon = 79.8612
     private var currentGrid: ElevationGrid? = null
     private var lastRender: RiskRenderResult? = null
 
     private var overlayJob: Job? = null
+    private var rainfallJob: Job? = null
     private var riskGroundOverlay: GroundOverlay? = null
     private var roadsOverlay: TilesOverlay? = null
     private var labelsOverlay: TilesOverlay? = null
@@ -71,7 +72,10 @@ class MainActivity : AppCompatActivity() {
     private var safePointMarker: Marker? = null
     private var safeRouteLine: Polyline? = null
     private var showSafeRoute = false
+
     private var liveRainfallMm: Int? = null
+    private var isManualSimulation = false
+    private var hasAutoFittedCamera = false
 
     // Watch Rings (1, 3, 5, 10 km) + 16-Bearing Radial Transects + 110 mm Stress Threshold
     private var selectedRadiusMeters = 5000.0
@@ -90,7 +94,7 @@ class MainActivity : AppCompatActivity() {
     ) { perms ->
         val granted = perms[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             perms[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-        if (granted) fetchGpsLocation(forceFresh = true) else loadMapAndTerrain()
+        if (granted) fetchGpsLocation(forceFresh = true) else loadMapAndTerrain(fitCamera = true)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -106,16 +110,40 @@ class MainActivity : AppCompatActivity() {
 
         elevationManager = ElevationManager(this)
         setupMapView()
-        binding.tvToggleRiskLayer.setOnClickListener {
-            showRiskLayer = !showRiskLayer
-            riskGroundOverlay?.let { it.isEnabled = showRiskLayer }
-            binding.tvToggleRiskLayer.text = if (showRiskLayer) "🛰️ Satellite Only" else "🌊 Show Risk"
-            binding.mapView.invalidate()
-        }
+        setupRadiusButtons()
         setupControls()
         setupBottomNavigation()
         checkLocationPermission(forceFresh = false)
         setupAutoUpdater()
+    }
+
+    private fun setupRadiusButtons() {
+        val buttons = listOf(
+            1000.0 to binding.btnRadius1km,
+            3000.0 to binding.btnRadius3km,
+            5000.0 to binding.btnRadius5km,
+            10000.0 to binding.btnRadius10km
+        )
+
+        fun refreshStyles() {
+            buttons.forEach { (radius, btn) ->
+                val selected = abs(radius - selectedRadiusMeters) < 1.0
+                val kmLabel = String.format(Locale.US, "%.1f km", radius / 1000.0)
+                btn.text = if (selected) "✓ $kmLabel" else kmLabel
+                btn.alpha = if (selected) 1.0f else 0.78f
+            }
+        }
+
+        buttons.forEach { (radius, btn) ->
+            btn.setOnClickListener {
+                selectedRadiusMeters = radius
+                refreshStyles()
+                drawWatchRingsAndRadials(currentLat, currentLon)
+                fitCameraToSelectedRadius(currentLat, currentLon, selectedRadiusMeters)
+                updateStressMetrics(binding.sbRainfall.progress, currentGrid)
+            }
+        }
+        refreshStyles()
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -173,8 +201,20 @@ class MainActivity : AppCompatActivity() {
         }
         binding.mapView.overlays.add(labelsOverlay)
 
-        binding.mapView.controller.setZoom(12.5)
+        binding.mapView.controller.setZoom(12.0)
         binding.mapView.controller.setCenter(GeoPoint(currentLat, currentLon))
+    }
+
+    private fun fitCameraToSelectedRadius(lat: Double, lon: Double, radiusMeters: Double) {
+        val latDelta = radiusMeters / 111_320.0
+        val lonDelta = radiusMeters / (111_320.0 * cos(Math.toRadians(lat)).coerceAtLeast(0.2))
+        val bbox = BoundingBox(lat + latDelta, lon + lonDelta, lat - latDelta, lon - lonDelta)
+        binding.mapView.post {
+            if (!isFinishing && !isDestroyed) {
+                binding.mapView.zoomToBoundingBox(bbox, false, 24)
+                binding.mapView.controller.setCenter(GeoPoint(lat, lon))
+            }
+        }
     }
 
     private fun drawWatchRingsAndRadials(lat: Double, lon: Double) {
@@ -185,10 +225,10 @@ class MainActivity : AppCompatActivity() {
 
         val center = GeoPoint(lat, lon)
         val colors = listOf(
-            Color.parseColor("#E53935"), // 1 km
-            Color.parseColor("#FB8C00"), // 3 km
-            Color.parseColor("#1E88E5"), // 5 km
-            Color.parseColor("#43A047")  // 10 km
+            Color.parseColor("#E53935"),
+            Color.parseColor("#FB8C00"),
+            Color.parseColor("#1E88E5"),
+            Color.parseColor("#43A047")
         )
 
         ringRadiiMeters.forEachIndexed { idx, radius ->
@@ -203,8 +243,10 @@ class MainActivity : AppCompatActivity() {
             binding.mapView.overlays.add(circle)
         }
 
-        for (bearing in 0 until 360 step 22) {
-            val endPoint = destinationPoint(lat, lon, selectedRadiusMeters, bearing.toDouble())
+        // Exact 16-bearing radial transects (every 22.5 degrees)
+        for (i in 0 until 16) {
+            val bearing = i * 22.5
+            val endPoint = destinationPoint(lat, lon, selectedRadiusMeters, bearing)
             val line = Polyline().apply {
                 setPoints(listOf(center, endPoint))
                 outlinePaint.color = Color.parseColor("#80FFFFFF")
@@ -234,17 +276,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupControls() {
+        binding.tvToggleRiskLayer.setOnClickListener {
+            showRiskLayer = !showRiskLayer
+            riskGroundOverlay?.let { it.isEnabled = showRiskLayer }
+            binding.tvToggleRiskLayer.text = if (showRiskLayer) "🛰️ Satellite Only" else "🌊 Show Risk"
+            binding.mapView.invalidate()
+        }
+
+        binding.btnView3dTerrain.setOnClickListener {
+            showTerrain3dDialog()
+        }
+
         binding.cardLocation.setOnClickListener {
             Toast.makeText(this, "Refreshing GPS location...", Toast.LENGTH_SHORT).show()
             checkLocationPermission(forceFresh = true)
         }
 
         binding.tvLiveRainBtn.setOnClickListener {
-            fetchLiveRainfall(showToast = true)
+            isManualSimulation = false
+            fetchLiveRainfall(showToast = true, forceApplySlider = true)
         }
 
         binding.sbRainfall.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) isManualSimulation = true
                 updateRainfallLabel(progress)
                 updateOverlayOnly(progress)
                 updateStressMetrics(progress, currentGrid)
@@ -302,11 +357,39 @@ class MainActivity : AppCompatActivity() {
                 File(cacheDir, "osmdroid").listFiles()?.forEach { it.deleteRecursively() }
                 File(cacheDir, "reports").listFiles()?.forEach { it.deleteRecursively() }
                 withContext(Dispatchers.Main) {
-                    updateCacheStats()
-                    Toast.makeText(this@MainActivity, "Offline cache cleared.", Toast.LENGTH_SHORT).show()
+                    if (!isFinishing && !isDestroyed) {
+                        updateCacheStats()
+                        Toast.makeText(this@MainActivity, "Offline cache cleared.", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
+    }
+
+    private fun showTerrain3dDialog() {
+        val grid = currentGrid
+        val view3d = Terrain3dBlockView(this).apply {
+            minimumHeight = 460
+            if (grid != null && grid.hasData) {
+                minElev = grid.minElevation
+                maxElev = grid.maxElevation
+            }
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle(String.format(Locale.US, "3D Terrain Block (%.1f km Zone)", selectedRadiusMeters / 1000.0))
+            .setView(view3d)
+            .setPositiveButton("Rotate +35°") { dialog, _ ->
+                view3d.yawDeg = (view3d.yawDeg + 35f) % 360f
+                dialog.dismiss()
+                AlertDialog.Builder(this)
+                    .setTitle("3D Terrain Block")
+                    .setView(view3d)
+                    .setPositiveButton("Close", null)
+                    .show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun setupBottomNavigation() {
@@ -361,12 +444,12 @@ class MainActivity : AppCompatActivity() {
                     applyLocation(loc.latitude, loc.longitude, loc.accuracy)
                 } else {
                     binding.tvGpsStatus.text = "5.0 km Watch  •  ● Default View (Tap Card for GPS)"
-                    loadMapAndTerrain()
+                    loadMapAndTerrain(fitCamera = true)
                 }
             }
             .addOnFailureListener {
                 binding.tvGpsStatus.text = "5.0 km Watch  •  ● Default View (Tap Card for GPS)"
-                loadMapAndTerrain()
+                loadMapAndTerrain(fitCamera = true)
             }
     }
 
@@ -374,7 +457,7 @@ class MainActivity : AppCompatActivity() {
         currentLat = lat
         currentLon = lon
         binding.tvGpsAccuracy.text = String.format(Locale.US, "GPS Accuracy: %dm", accuracy.roundToInt())
-        loadMapAndTerrain()
+        loadMapAndTerrain(fitCamera = true)
     }
 
     private fun setButtonsEnabled(enabled: Boolean) {
@@ -383,7 +466,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnExportShare.isEnabled = enabled
     }
 
-    private fun loadMapAndTerrain() {
+    private fun loadMapAndTerrain(fitCamera: Boolean) {
         binding.tvLocationCoords.text = "Current Location: ${formatCoords(currentLat, currentLon)}"
         binding.pbLoading.visibility = View.VISIBLE
         setButtonsEnabled(false)
@@ -394,29 +477,22 @@ class MainActivity : AppCompatActivity() {
                 currentGrid = grid
 
                 drawWatchRingsAndRadials(currentLat, currentLon)
-                updateStressMetrics(binding.sbRainfall.progress, grid)
-
-                val bbox = BoundingBox(grid.maxLat, grid.maxLon, grid.minLat, grid.minLon)
-                binding.mapView.post {
-                    binding.mapView.zoomToBoundingBox(bbox, false, 0)
-                    binding.mapView.controller.setCenter(GeoPoint(currentLat, currentLon))
+                if (fitCamera || !hasAutoFittedCamera) {
+                    fitCameraToSelectedRadius(currentLat, currentLon, selectedRadiusMeters)
+                    hasAutoFittedCamera = true
                 }
+                updateStressMetrics(binding.sbRainfall.progress, grid)
 
                 if (!grid.hasData) {
                     binding.tvElevation.text = "Elevation: Unavailable"
                     binding.tvRiskWarning.text = "⚠ No internet & no offline terrain data for this area"
-                    Toast.makeText(
-                        this@MainActivity,
-                        "No internet & no offline terrain data for this area.",
-                        Toast.LENGTH_LONG
-                    ).show()
                 } else {
                     binding.tvElevation.text = String.format(Locale.US, "Elevation: %dm", grid.centerElevation.roundToInt())
                     updateRainfallLabel(binding.sbRainfall.progress)
                     updateOverlayOnly(binding.sbRainfall.progress)
                     updateDataTab(grid)
                     if (showSafeRoute) updateSafeRouteOverlay(grid)
-                    fetchLiveRainfall(showToast = false)
+                    fetchLiveRainfall(showToast = false, forceApplySlider = liveRainfallMm == null && !isManualSimulation)
                 }
             } finally {
                 binding.pbLoading.visibility = View.GONE
@@ -425,13 +501,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun fetchLiveRainfall(showToast: Boolean) {
+    private fun fetchLiveRainfall(showToast: Boolean, forceApplySlider: Boolean) {
         if (showToast) {
             Toast.makeText(this, "Fetching live 24h rainfall...", Toast.LENGTH_SHORT).show()
         }
         val lat = currentLat
         val lon = currentLon
-        lifecycleScope.launch(Dispatchers.IO) {
+        rainfallJob?.cancel()
+        rainfallJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val url = String.format(
                     Locale.US,
@@ -451,11 +528,18 @@ class MainActivity : AppCompatActivity() {
                     }
                     val liveMm = sum.roundToInt().coerceIn(0, 300)
                     withContext(Dispatchers.Main) {
+                        if (isFinishing || isDestroyed) return@withContext
                         liveRainfallMm = liveMm
-                        binding.sbRainfall.progress = liveMm.coerceAtMost(binding.sbRainfall.max)
-                        updateRainfallLabel(liveMm)
-                        updateOverlayOnly(liveMm)
-                        updateStressMetrics(liveMm, currentGrid)
+                        val activeMm = if (forceApplySlider || !isManualSimulation) {
+                            val clamped = liveMm.coerceAtMost(binding.sbRainfall.max)
+                            binding.sbRainfall.progress = clamped
+                            clamped
+                        } else {
+                            binding.sbRainfall.progress
+                        }
+                        updateRainfallLabel(activeMm)
+                        updateOverlayOnly(activeMm)
+                        updateStressMetrics(activeMm, currentGrid)
                         if (showToast) {
                             Toast.makeText(
                                 this@MainActivity,
@@ -468,11 +552,13 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {
                 if (showToast) {
                     withContext(Dispatchers.Main) {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "Offline: Adjust rainfall slider manually.",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Offline: Adjust 0-150 mm slider manually.",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     }
                 }
             }
@@ -489,31 +575,36 @@ class MainActivity : AppCompatActivity() {
         val base = liveRainfallMm
         binding.tvRainfallValue.text = when {
             base == null -> String.format(Locale.US, "%d mm (%s)", mm, label)
-            mm == base -> String.format(Locale.US, "● Live: %d mm (%s)", mm, label)
+            !isManualSimulation -> String.format(Locale.US, "● Live: %d mm (%s)", base, label)
             else -> {
                 val diff = mm - base
                 val sign = if (diff > 0) "+" else ""
-                String.format(Locale.US, "Sim: %d mm (%s%d mm)", mm, sign, diff)
+                String.format(Locale.US, "Sim: %d mm (%s%d vs %d)", mm, sign, diff, base)
             }
         }
     }
 
     private fun updateStressMetrics(rainfallMm: Int, grid: ElevationGrid?) {
-        val areaSqKm = Math.PI * (selectedRadiusMeters / 1000.0) * (selectedRadiusMeters / 1000.0)
+        val radiusKm = selectedRadiusMeters / 1000.0
+        val areaSqKm = Math.PI * radiusKm * radiusKm
         val soilMoistureMm = 44
         val surplusGapMm = rainfallMm - soilMoistureMm
         val stressLoadRatio = (rainfallMm.toDouble() / stressThresholdMm.toDouble()) * 100.0
-        val excessVolumeM3 = (rainfallMm.coerceAtLeast(0) / 1000.0) * (areaSqKm * 1_000_000.0)
+        val rainfallVolumeM3 = (rainfallMm.coerceAtLeast(0) / 1000.0) * (areaSqKm * 1_000_000.0)
         val lowlandExposurePct = if (grid != null && grid.hasData) lastRender?.riskPercent ?: 0 else 0
+
+        binding.tvStressLoad.text = String.format(Locale.US, "%.1f%%", stressLoadRatio)
+        binding.tvMoistureGap.text = String.format(Locale.US, "%+d mm", surplusGapMm)
+        binding.tvExcessVolume.text = String.format(Locale.US, "%.2fM m³", rainfallVolumeM3 / 1_000_000.0)
+        binding.tvTerrainImpact.text = String.format(Locale.US, "%d%%", lowlandExposurePct)
 
         binding.tvGpsStatus.text = String.format(
             Locale.US,
-            "%.1f km (%.2f km²) • Load %.1f%% • Gap %+d mm • Vol %.2fM m³ • %d%%",
-            selectedRadiusMeters / 1000.0,
+            "%.1f km (%.2f km²) • Load %.1f%% • Gap %+d mm • %d%%",
+            radiusKm,
             areaSqKm,
             stressLoadRatio,
             surplusGapMm,
-            excessVolumeM3 / 1_000_000.0,
             lowlandExposurePct
         )
     }
@@ -553,6 +644,7 @@ class MainActivity : AppCompatActivity() {
             binding.tvLegendSafe.text = String.format(Locale.US, "■ Safe (>%.0fm)", result.cautionCutoffMeters)
 
             updateAlertsTab(rainfallMm, result)
+            updateStressMetrics(rainfallMm, grid)
         }
     }
 
@@ -592,39 +684,53 @@ class MainActivity : AppCompatActivity() {
 
     private fun cacheCurrentAreaOffline() {
         val grid = currentGrid
+        if (grid == null || !grid.hasData) {
+            Toast.makeText(this, "Wait for terrain data before caching offline.", Toast.LENGTH_SHORT).show()
+            return
+        }
         Toast.makeText(this, "Caching satellite & terrain tiles for offline use...", Toast.LENGTH_SHORT).show()
-        loadMapAndTerrain()
 
-        if (grid != null) {
-            try {
-                val bbox = BoundingBox(grid.maxLat, grid.maxLon, grid.minLat, grid.minLon)
-                val cacheManager = CacheManager(binding.mapView)
-                cacheManager.downloadAreaAsyncNoUI(
-                    this,
-                    bbox,
-                    13,
-                    15,
-                    object : CacheManager.CacheManagerCallback {
-                        override fun onTaskComplete() {
-                            runOnUiThread {
+        try {
+            val bbox = BoundingBox(grid.maxLat, grid.maxLon, grid.minLat, grid.minLon)
+            val cacheManager = CacheManager(binding.mapView)
+            cacheManager.downloadAreaAsyncNoUI(
+                this,
+                bbox,
+                13,
+                15,
+                object : CacheManager.CacheManagerCallback {
+                    override fun onTaskComplete() {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
                                 Toast.makeText(this@MainActivity, "Offline map saved!", Toast.LENGTH_SHORT).show()
                             }
                         }
-                        override fun updateProgress(progress: Int, currentZoomLevel: Int, zoomMin: Int, zoomMax: Int) {}
-                        override fun downloadStarted() {}
-                        override fun setPossibleTilesInArea(total: Int) {}
-                        override fun onTaskFailed(errors: Int) {}
                     }
-                )
-            } catch (_: Exception) {
-                // Terrain tiles still cached via ElevationManager
-            }
+                    override fun updateProgress(progress: Int, currentZoomLevel: Int, zoomMin: Int, zoomMax: Int) {}
+                    override fun downloadStarted() {}
+                    override fun setPossibleTilesInArea(total: Int) {}
+                    override fun onTaskFailed(errors: Int) {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                Toast.makeText(this@MainActivity, "Offline tile cache had $errors issue(s).", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                }
+            )
+        } catch (_: Exception) {
+            Toast.makeText(this, "Terrain cache kept; map tile cache skipped.", Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun exportPdfWithPixelCopy(grid: ElevationGrid, render: RiskRenderResult) {
-        setButtonsEnabled(false)
         val view = binding.mapContainer
+        if (binding.tabMap.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) {
+            Toast.makeText(this, "Switch to Map tab before exporting PDF.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        setButtonsEnabled(false)
         val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
         val location = IntArray(2)
         view.getLocationInWindow(location)
@@ -680,10 +786,11 @@ class MainActivity : AppCompatActivity() {
             Locale.US,
             "Center GPS: %s\n" +
                 "Center Elevation: %d m\n" +
-                "Lowest Point (2.5 km): %.1f m\n" +
-                "Highest Point (2.5 km): %.1f m\n" +
+                "Lowest Point (2.5 km grid): %.1f m\n" +
+                "Highest Point (2.5 km grid): %.1f m\n" +
                 "Elevation Range: %.1f m\n" +
                 "Nearest Highland Peak: %d m away (%s, %d°)\n" +
+                "Active Watch Ring: %.1f km\n" +
                 "DEM Source: AWS Terrarium (Zoom 14, ~9.5m/px)",
             formatCoords(grid.centerLat, grid.centerLon),
             grid.centerElevation.roundToInt(),
@@ -692,7 +799,8 @@ class MainActivity : AppCompatActivity() {
             grid.maxElevation - grid.minElevation,
             grid.highestDistanceMeters,
             dir,
-            grid.highestBearingDegrees
+            grid.highestBearingDegrees,
+            selectedRadiusMeters / 1000.0
         )
     }
 
@@ -829,6 +937,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         overlayJob?.cancel()
+        rainfallJob?.cancel()
         binding.mapView.onDetach()
         super.onDestroy()
     }
