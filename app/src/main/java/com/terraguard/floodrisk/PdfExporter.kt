@@ -163,4 +163,36 @@ object PdfExporter {
             Toast.makeText(context, "No app found to share PDF.", Toast.LENGTH_SHORT).show()
         }
     }
+fun generateA4PdfFileWith3d(
+    context: Context,
+    mapSnapshot: Bitmap,
+    terrain3dSnapshot: Bitmap?,
+    lat: Double,
+    lon: Double,
+    elevationMeters: Int,
+    rainfallMm: Int,
+    riskPercent: Int,
+    highCutoff: Float,
+    cautionCutoff: Float
+): File {
+    val file = generateA4PdfFile(
+        context = context,
+        mapSnapshot = mapSnapshot,
+        lat = lat,
+        lon = lon,
+        elevationMeters = elevationMeters,
+        rainfallMm = rainfallMm,
+        riskPercent = riskPercent,
+        highCutoff = highCutoff,
+        cautionCutoff = cautionCutoff
+    )
+    if (terrain3dSnapshot != null && !terrain3dSnapshot.isRecycled) {
+        val reportsDir = File(context.cacheDir, "reports").apply { mkdirs() }
+        val snapFile = File(reportsDir, file.nameWithoutExtension + "_3d.png")
+        snapFile.outputStream().use { out ->
+            terrain3dSnapshot.compress(Bitmap.CompressFormat.PNG, 90, out)
+        }
+    }
+    return file
+}
 }
