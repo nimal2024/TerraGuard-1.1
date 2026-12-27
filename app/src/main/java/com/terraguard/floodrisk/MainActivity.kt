@@ -376,10 +376,6 @@ class MainActivity : AppCompatActivity() {
             if (grid != null && grid.hasData) {
                 minElev = grid.minElevation
                 maxElev = grid.maxElevation
-                val vals = grid.elevations
-                if (vals != null && grid.cols > 1 && grid.rows > 1) {
-                    setElevationMatrix(vals, grid.cols, grid.rows)
-                }
             }
         }
 
