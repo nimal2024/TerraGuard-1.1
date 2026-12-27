@@ -19,6 +19,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
@@ -27,32 +28,37 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
 import org.osmdroid.config.Configuration
-import org.osmdroid.tileprovider.cachemanager.CacheManager
 import org.osmdroid.tileprovider.MapTileProviderBasic
+import org.osmdroid.tileprovider.cachemanager.CacheManager
 import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
-import org.osmdroid.views.overlay.TilesOverlay
 import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.util.MapTileIndex
 import org.osmdroid.views.overlay.GroundOverlay
 import org.osmdroid.views.overlay.Marker
+import org.osmdroid.views.overlay.Polygon
 import org.osmdroid.views.overlay.Polyline
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import org.json.JSONObject
+import org.osmdroid.views.overlay.TilesOverlay
 import java.io.File
-import java.util.concurrent.TimeUnit
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlin.math.asin
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var elevationManager: ElevationManager
 
-    private var currentLat = 6.9271 // Default Colombo fallback until GPS lock
+    private var currentLat = 6.9271 // Default fallback until GPS lock
     private var currentLon = 79.8612
     private var currentGrid: ElevationGrid? = null
     private var lastRender: RiskRenderResult? = null
@@ -66,6 +72,14 @@ class MainActivity : AppCompatActivity() {
     private var safeRouteLine: Polyline? = null
     private var showSafeRoute = false
     private var liveRainfallMm: Int? = null
+
+    // Watch Rings (1, 3, 5, 10 km) + 16-Bearing Radial Transects + 110 mm Stress Threshold
+    private var selectedRadiusMeters = 5000.0
+    private val ringRadiiMeters = listOf(1000.0, 3000.0, 5000.0, 10000.0)
+    private val rangeRings = mutableListOf<Polygon>()
+    private val radialLines = mutableListOf<Polyline>()
+    private val stressThresholdMm = 110
+
     private val weatherHttpClient = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
@@ -75,14 +89,13 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { perms ->
         val granted = perms[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-                perms[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+            perms[Manifest.permission.ACCESS_COARSE_LOCATION] == true
         if (granted) fetchGpsLocation(forceFresh = true) else loadMapAndTerrain()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Internal storage config for osmdroid (Android 10-15 safe)
         val osmdroidConfig = Configuration.getInstance()
         osmdroidConfig.userAgentValue = packageName
         osmdroidConfig.osmdroidBasePath = filesDir
@@ -107,7 +120,6 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun setupMapView() {
-        // Custom Esri World Imagery source using correct {z}/{y}/{x} ordering
         val esriSatellite = object : OnlineTileSourceBase(
             "EsriWorldImagery",
             1, 18, 256, ".jpg",
@@ -121,10 +133,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
         binding.mapView.setTileSource(esriSatellite)
-        binding.mapView.setMultiTouchControls(false)
-        // Lock map panning so ScrollView never conflicts with the 2.5 km GPS circle
-        binding.mapView.setOnTouchListener { _, _ -> true }
-        // Transparent Roads & Highways overlay (drawn ABOVE risk colors)
+        binding.mapView.setMultiTouchControls(true)
+
         val esriRoads = object : OnlineTileSourceBase(
             "EsriWorldRoads",
             1, 18, 256, ".png",
@@ -144,7 +154,6 @@ class MainActivity : AppCompatActivity() {
         }
         binding.mapView.overlays.add(roadsOverlay)
 
-        // Transparent Place Names & Boundaries overlay (drawn ABOVE roads & risk colors)
         val esriLabels = object : OnlineTileSourceBase(
             "EsriWorldLabels",
             1, 18, 256, ".png",
@@ -164,12 +173,67 @@ class MainActivity : AppCompatActivity() {
         }
         binding.mapView.overlays.add(labelsOverlay)
 
-        binding.mapView.controller.setZoom(13.5)
+        binding.mapView.controller.setZoom(12.5)
         binding.mapView.controller.setCenter(GeoPoint(currentLat, currentLon))
     }
 
+    private fun drawWatchRingsAndRadials(lat: Double, lon: Double) {
+        rangeRings.forEach { binding.mapView.overlays.remove(it) }
+        radialLines.forEach { binding.mapView.overlays.remove(it) }
+        rangeRings.clear()
+        radialLines.clear()
+
+        val center = GeoPoint(lat, lon)
+        val colors = listOf(
+            Color.parseColor("#E53935"), // 1 km
+            Color.parseColor("#FB8C00"), // 3 km
+            Color.parseColor("#1E88E5"), // 5 km
+            Color.parseColor("#43A047")  // 10 km
+        )
+
+        ringRadiiMeters.forEachIndexed { idx, radius ->
+            val isSelected = abs(radius - selectedRadiusMeters) < 1.0
+            val circle = Polygon(binding.mapView).apply {
+                points = Polygon.pointsAsCircle(center, radius)
+                fillPaint.color = if (isSelected) Color.parseColor("#181E88E5") else Color.TRANSPARENT
+                outlinePaint.color = colors[idx]
+                outlinePaint.strokeWidth = if (isSelected) 6f else 3f
+            }
+            rangeRings.add(circle)
+            binding.mapView.overlays.add(circle)
+        }
+
+        for (bearing in 0 until 360 step 22) {
+            val endPoint = destinationPoint(lat, lon, selectedRadiusMeters, bearing.toDouble())
+            val line = Polyline().apply {
+                setPoints(listOf(center, endPoint))
+                outlinePaint.color = Color.parseColor("#80FFFFFF")
+                outlinePaint.strokeWidth = 2f
+            }
+            radialLines.add(line)
+            binding.mapView.overlays.add(line)
+        }
+
+        binding.mapView.invalidate()
+    }
+
+    private fun destinationPoint(lat: Double, lon: Double, distMeters: Double, bearingDeg: Double): GeoPoint {
+        val r = 6378137.0
+        val brng = Math.toRadians(bearingDeg)
+        val lat1 = Math.toRadians(lat)
+        val lon1 = Math.toRadians(lon)
+        val lat2 = asin(
+            sin(lat1) * cos(distMeters / r) +
+                cos(lat1) * sin(distMeters / r) * cos(brng)
+        )
+        val lon2 = lon1 + atan2(
+            sin(brng) * sin(distMeters / r) * cos(lat1),
+            cos(distMeters / r) - sin(lat1) * sin(lat2)
+        )
+        return GeoPoint(Math.toDegrees(lat2), Math.toDegrees(lon2))
+    }
+
     private fun setupControls() {
-        // Tap Location Card anytime to refresh live GPS
         binding.cardLocation.setOnClickListener {
             Toast.makeText(this, "Refreshing GPS location...", Toast.LENGTH_SHORT).show()
             checkLocationPermission(forceFresh = true)
@@ -183,6 +247,7 @@ class MainActivity : AppCompatActivity() {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 updateRainfallLabel(progress)
                 updateOverlayOnly(progress)
+                updateStressMetrics(progress, currentGrid)
             }
             override fun onStartTrackingTouch(seekBar: SeekBar?) {}
             override fun onStopTrackingTouch(seekBar: SeekBar?) {}
@@ -287,20 +352,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun requestCurrentLocation(fused: com.google.android.gms.location.FusedLocationProviderClient) {
-        binding.tvGpsStatus.text = "2.5 km Radius  •  ● Acquiring Live GPS..."
+    private fun requestCurrentLocation(fused: FusedLocationProviderClient) {
+        binding.tvGpsStatus.text = "5.0 km Watch  •  ● Acquiring Live GPS..."
         val cts = CancellationTokenSource()
         fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token)
             .addOnSuccessListener { loc ->
                 if (loc != null) {
                     applyLocation(loc.latitude, loc.longitude, loc.accuracy)
                 } else {
-                    binding.tvGpsStatus.text = "2.5 km Radius  •  ● Default View (Tap Card for GPS)"
+                    binding.tvGpsStatus.text = "5.0 km Watch  •  ● Default View (Tap Card for GPS)"
                     loadMapAndTerrain()
                 }
             }
             .addOnFailureListener {
-                binding.tvGpsStatus.text = "2.5 km Radius  •  ● Default View (Tap Card for GPS)"
+                binding.tvGpsStatus.text = "5.0 km Watch  •  ● Default View (Tap Card for GPS)"
                 loadMapAndTerrain()
             }
     }
@@ -308,7 +373,6 @@ class MainActivity : AppCompatActivity() {
     private fun applyLocation(lat: Double, lon: Double, accuracy: Float) {
         currentLat = lat
         currentLon = lon
-        binding.tvGpsStatus.text = "2.5 km Radius  •  ● GPS Active"
         binding.tvGpsAccuracy.text = String.format(Locale.US, "GPS Accuracy: %dm", accuracy.roundToInt())
         loadMapAndTerrain()
     }
@@ -329,7 +393,9 @@ class MainActivity : AppCompatActivity() {
                 val grid = elevationManager.loadElevationGrid(currentLat, currentLon, 2500.0, 200)
                 currentGrid = grid
 
-                // Fit MapView cleanly to exact 2.5 km BoundingBox after layout
+                drawWatchRingsAndRadials(currentLat, currentLon)
+                updateStressMetrics(binding.sbRainfall.progress, grid)
+
                 val bbox = BoundingBox(grid.maxLat, grid.maxLon, grid.minLat, grid.minLon)
                 binding.mapView.post {
                     binding.mapView.zoomToBoundingBox(bbox, false, 0)
@@ -381,16 +447,15 @@ class MainActivity : AppCompatActivity() {
                     val arr = hourly.getJSONArray("precipitation")
                     var sum = 0.0
                     for (i in 0 until arr.length()) {
-                        if (!arr.isNull(i)) {
-                            sum += arr.optDouble(i, 0.0)
-                        }
+                        if (!arr.isNull(i)) sum += arr.optDouble(i, 0.0)
                     }
                     val liveMm = sum.roundToInt().coerceIn(0, 300)
                     withContext(Dispatchers.Main) {
                         liveRainfallMm = liveMm
-                        binding.sbRainfall.progress = liveMm
+                        binding.sbRainfall.progress = liveMm.coerceAtMost(binding.sbRainfall.max)
                         updateRainfallLabel(liveMm)
                         updateOverlayOnly(liveMm)
+                        updateStressMetrics(liveMm, currentGrid)
                         if (showToast) {
                             Toast.makeText(
                                 this@MainActivity,
@@ -433,11 +498,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateStressMetrics(rainfallMm: Int, grid: ElevationGrid?) {
+        val areaSqKm = Math.PI * (selectedRadiusMeters / 1000.0) * (selectedRadiusMeters / 1000.0)
+        val soilMoistureMm = 44
+        val surplusGapMm = rainfallMm - soilMoistureMm
+        val stressLoadRatio = (rainfallMm.toDouble() / stressThresholdMm.toDouble()) * 100.0
+        val excessVolumeM3 = (rainfallMm.coerceAtLeast(0) / 1000.0) * (areaSqKm * 1_000_000.0)
+        val lowlandExposurePct = if (grid != null && grid.hasData) lastRender?.riskPercent ?: 0 else 0
+
+        binding.tvGpsStatus.text = String.format(
+            Locale.US,
+            "%.1f km (%.2f km²) • Load %.1f%% • Gap %+d mm • Vol %.2fM m³ • %d%%",
+            selectedRadiusMeters / 1000.0,
+            areaSqKm,
+            stressLoadRatio,
+            surplusGapMm,
+            excessVolumeM3 / 1_000_000.0,
+            lowlandExposurePct
+        )
+    }
+
     private fun updateOverlayOnly(rainfallMm: Int) {
         val grid = currentGrid ?: return
         if (!grid.hasData) return
 
-        // Cancel any previous in-flight render job to prevent flicker / race conditions
         overlayJob?.cancel()
         overlayJob = lifecycleScope.launch {
             val result = withContext(Dispatchers.Default) {
@@ -445,7 +529,6 @@ class MainActivity : AppCompatActivity() {
             }
             lastRender = result
 
-            // Reuse single GroundOverlay anchored to exact GPS bounds (zero drift, no leak)
             val overlay = riskGroundOverlay ?: GroundOverlay().also {
                 riskGroundOverlay = it
                 binding.mapView.overlays.add(0, it)
@@ -575,9 +658,8 @@ class MainActivity : AppCompatActivity() {
                 rect,
                 bitmap,
                 { copyResult ->
-                    if (copyResult == PixelCopy.SUCCESS) {
-                        onBitmapReady(bitmap)
-                    } else {
+                    if (copyResult == PixelCopy.SUCCESS) onBitmapReady(bitmap)
+                    else {
                         val canvas = Canvas(bitmap)
                         view.draw(canvas)
                         onBitmapReady(bitmap)
@@ -597,17 +679,17 @@ class MainActivity : AppCompatActivity() {
         binding.tvDataDetails.text = String.format(
             Locale.US,
             "Center GPS: %s\n" +
-                    "Center Elevation: %d m\n" +
-                    "Lowest Point (2.5 km): %.1f m\n" +
-                    "Highest Point (2.5 km): %.1f m\n" +
-                    "Elevation Range: %.1f m\n" +
-                    "Nearest Highland Peak: %d m away (%s, %d°)\n" +
-                    "DEM Source: AWS Terrarium (Zoom 14, ~9.5m/px)",
+                "Center Elevation: %d m\n" +
+                "Lowest Point (2.5 km): %.1f m\n" +
+                "Highest Point (2.5 km): %.1f m\n" +
+                "Elevation Range: %.1f m\n" +
+                "Nearest Highland Peak: %d m away (%s, %d°)\n" +
+                "DEM Source: AWS Terrarium (Zoom 14, ~9.5m/px)",
             formatCoords(grid.centerLat, grid.centerLon),
             grid.centerElevation.roundToInt(),
             grid.minElevation,
             grid.maxElevation,
-            (grid.maxElevation - grid.minElevation),
+            grid.maxElevation - grid.minElevation,
             grid.highestDistanceMeters,
             dir,
             grid.highestBearingDegrees
@@ -624,15 +706,15 @@ class MainActivity : AppCompatActivity() {
         binding.tvAlertsDetails.text = String.format(
             Locale.US,
             "Simulated Rainfall: %d mm / 24h\n" +
-                    "Alert Level: %s\n" +
-                    "Estimated Lowland Area at Risk: %d%%\n" +
-                    "High Risk Cutoff: <= %.0f m\n" +
-                    "Caution Zone: %.0f m - %.0f m\n" +
-                    "Safe Highlands: > %.0f m\n\n" +
-                    "Official Emergency Contacts (Sri Lanka):\n" +
-                    "• Disaster Management Centre (DMC): 117\n" +
-                    "• Police Emergency: 119\n" +
-                    "• Ambulance (Suwa Seriya): 1990",
+                "Alert Level: %s\n" +
+                "Estimated Lowland Area at Risk: %d%%\n" +
+                "High Risk Cutoff: <= %.0f m\n" +
+                "Caution Zone: %.0f m - %.0f m\n" +
+                "Safe Highlands: > %.0f m\n\n" +
+                "Official Emergency Contacts (Sri Lanka):\n" +
+                "• Disaster Management Centre (DMC): 117\n" +
+                "• Police Emergency: 119\n" +
+                "• Ambulance (Suwa Seriya): 1990",
             rainfallMm,
             severity,
             render.riskPercent,
@@ -673,7 +755,6 @@ class MainActivity : AppCompatActivity() {
         val dirs = arrayOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
         return dirs[((deg + 22.5) / 45.0).toInt() % 8]
     }
-
 
     private fun setupAutoUpdater() {
         binding.tvAppVersion.text = String.format(
