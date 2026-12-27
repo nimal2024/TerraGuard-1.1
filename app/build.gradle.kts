@@ -70,4 +70,7 @@ dependencies {
 
     // Native Android GPS Location
     implementation("com.google.android.gms:play-services-location:21.3.0")
+
+    // Local Unit Tests (JUnit 4)
+    testImplementation("junit:junit:4.13.2")
 }
