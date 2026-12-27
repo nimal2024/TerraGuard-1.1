@@ -3,7 +3,10 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val buildNum = (project.findProperty("buildNumber") as String?)?.toIntOrNull() ?: 1
+val buildNum = ((project.findProperty("buildNum") ?: project.findProperty("buildNumber")) as String?)
+    ?.toIntOrNull()
+    ?: System.getenv("BUILD_NUMBER")?.toIntOrNull()
+    ?: 1
 
 android {
     namespace = "com.terraguard.floodrisk"
